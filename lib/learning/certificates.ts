@@ -36,6 +36,7 @@ export type IssuedCertificate = {
 export type CertificateStatus =
   | { state: "not_offered" }
   | { state: "signed_out" }
+  | { state: "unavailable" }
   | { state: "in_progress"; lessonsDone: number; lessonsTotal: number; score: number | null; minimum: number }
   | { state: "score_too_low"; score: number; minimum: number }
   | { state: "eligible"; score: number | null; minimum: number }
@@ -64,28 +65,33 @@ function toIssued(row: {
 
 /** Where a learner stands on the certificate for one course. */
 export async function getCertificateStatus(userId: string | null, courseId: string): Promise<CertificateStatus> {
-  const course = await loadCourse(courseId);
-  if (!course?.certificate?.enabled) return { state: "not_offered" };
-  if (!userId) return { state: "signed_out" };
+  try {
+    const course = await loadCourse(courseId);
+    if (!course?.certificate?.enabled) return { state: "not_offered" };
+    if (!userId) return { state: "signed_out" };
 
-  const enrollment = await db.orm.public.Enrollment.where({ clerkUserId: userId, sanityCourseId: courseId }).first();
-  if (enrollment) {
-    const existing = await db.orm.public.Certificate.where({ enrollmentId: enrollment.id }).first();
-    if (existing) return { state: "issued", certificate: toIssued(existing) };
+    const enrollment = await db.orm.public.Enrollment.where({ clerkUserId: userId, sanityCourseId: courseId }).first();
+    if (enrollment) {
+      const existing = await db.orm.public.Certificate.where({ enrollmentId: enrollment.id }).first();
+      if (existing) return { state: "issued", certificate: toIssued(existing) };
+    }
+
+    const progress = await getCourseProgress(userId, courseId);
+    const flat = flattenCurriculum(course.modules);
+    const lessonsDone = flat.filter((l) => progress.completedLessonIds.has(l._id)).length;
+    const minimum = course.minimumScore ?? DEFAULT_MINIMUM;
+    const score = progress.finalScore;
+
+    if (flat.length === 0 || lessonsDone < flat.length) {
+      return { state: "in_progress", lessonsDone, lessonsTotal: flat.length, score, minimum };
+    }
+    // A course with nothing scored is passed by completing it.
+    if (score !== null && score < minimum) return { state: "score_too_low", score, minimum };
+    return { state: "eligible", score, minimum };
+  } catch (error) {
+    console.warn("getCertificateStatus failed:", error);
+    return { state: "unavailable" };
   }
-
-  const progress = await getCourseProgress(userId, courseId);
-  const flat = flattenCurriculum(course.modules);
-  const lessonsDone = flat.filter((l) => progress.completedLessonIds.has(l._id)).length;
-  const minimum = course.minimumScore ?? DEFAULT_MINIMUM;
-  const score = progress.finalScore;
-
-  if (flat.length === 0 || lessonsDone < flat.length) {
-    return { state: "in_progress", lessonsDone, lessonsTotal: flat.length, score, minimum };
-  }
-  // A course with nothing scored is passed by completing it.
-  if (score !== null && score < minimum) return { state: "score_too_low", score, minimum };
-  return { state: "eligible", score, minimum };
 }
 
 // Unambiguous characters only: no 0/O, 1/I/L, so numbers can be read out and typed back.
@@ -128,6 +134,9 @@ export async function issueCertificate(args: { userId: string; courseId: string;
   try {
     const status = await getCertificateStatus(args.userId, args.courseId);
     if (status.state === "issued") return { ok: true, certificate: status.certificate };
+    if (status.state === "unavailable") {
+      return { ok: false, reason: "unavailable", message: "We couldn't issue the certificate just now. Please try again." };
+    }
     if (status.state !== "eligible") {
       return { ok: false, reason: "not_eligible", message: "Finish every lesson with a qualifying score first." };
     }
@@ -173,14 +182,19 @@ export type PublicCertificate = IssuedCertificate & { certificateTitle: string; 
 export async function findCertificate(number: string): Promise<PublicCertificate | null> {
   const normalized = normalizeCertificateNumber(number);
   if (!normalized) return null;
-  const row = await db.orm.public.Certificate.where({ certificateNumber: normalized }).first();
-  if (!row?.issuedAt) return null;
+  try {
+    const row = await db.orm.public.Certificate.where({ certificateNumber: normalized }).first();
+    if (!row?.issuedAt) return null;
 
-  const enrollment = await db.orm.public.Enrollment.where({ id: row.enrollmentId }).first();
-  const course = enrollment ? await loadCourse(enrollment.sanityCourseId) : null;
-  return {
-    ...toIssued(row),
-    certificateTitle: course?.certificate?.certificateTitle || "Certificate of Completion",
-    courseSlug: course?.slug ?? null,
-  };
+    const enrollment = await db.orm.public.Enrollment.where({ id: row.enrollmentId }).first();
+    const course = enrollment ? await loadCourse(enrollment.sanityCourseId) : null;
+    return {
+      ...toIssued(row),
+      certificateTitle: course?.certificate?.certificateTitle || "Certificate of Completion",
+      courseSlug: course?.slug ?? null,
+    };
+  } catch (error) {
+    console.warn("findCertificate failed:", error);
+    return null;
+  }
 }

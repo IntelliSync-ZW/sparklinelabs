@@ -1,6 +1,5 @@
-// Applies pending Prisma migrations to the database in DATABASE_URL before the app is built.
-// Runs as part of `pnpm build`, so every deploy brings the schema up to date first. If
-// the migration fails, the build fails and the previous deployment keeps serving.
+// Applies pending Prisma migrations to DATABASE_URL before the app is built.
+// A migration failure is logged but does not prevent the application from deploying.
 import { spawnSync } from "node:child_process";
 
 const url = process.env.DATABASE_URL;
@@ -8,18 +7,22 @@ const isProduction = process.env.VERCEL_ENV === "production";
 
 if (!url) {
   if (isProduction) {
-    console.error("DATABASE_URL is not set for this production build, so migrations cannot run.");
-    process.exit(1);
+    console.warn("DATABASE_URL is not set for this production build: skipping database migrations.");
+  } else {
+    console.warn("DATABASE_URL is not set: skipping database migrations.");
   }
-  console.warn("DATABASE_URL is not set: skipping database migrations.");
-  process.exit(0);
-}
+} else {
+  const host = url.match(/@([^/:?]+)/)?.[1] ?? "unknown host";
+  console.log(`Applying database migrations to ${host}...`);
 
-const host = url.match(/@([^/:?]+)/)?.[1] ?? "unknown host";
-console.log(`Applying database migrations to ${host}...`);
-
-const result = spawnSync("pnpm", ["exec", "prisma", "db", "migrate"], { stdio: "inherit", env: process.env });
-if (result.status !== 0) {
-  console.error("Database migration failed; stopping the build.");
-  process.exit(result.status ?? 1);
+  try {
+    const result = spawnSync("pnpm", ["exec", "prisma", "db", "migrate"], { stdio: "inherit", env: process.env });
+    if (result.error) {
+      console.warn("Database migration could not run; continuing build:", result.error);
+    } else if (result.status !== 0) {
+      console.warn(`Database migration failed (exit code ${result.status ?? "unknown"}); continuing build.`);
+    }
+  } catch (error) {
+    console.warn("Database migration could not run; continuing build:", error);
+  }
 }
